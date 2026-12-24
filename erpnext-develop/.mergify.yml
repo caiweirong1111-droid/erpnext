@@ -1,0 +1,91 @@
+shared:
+  pr_checks: &pr_checks
+    - base~=^(develop|version-15-hotfix|version-16-hotfix)$
+    - label!=dont-merge
+    - check-success=linters
+    # Same types as commitlint.config.js; rechecked on every title edit
+    - or:
+        - 'title~=^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\(.+\))?!?: \S'
+        - 'title~=^[Rr]evert '
+  suite_checks: &suite_checks
+    - or:
+        - and:
+            - check-success=Patch Test
+            - check-success=Python Unit Tests (1)
+            - check-success=Python Unit Tests (2)
+            - check-success=Python Unit Tests (3)
+            - check-success=Python Unit Tests (4)
+        # Only the translation template changed: the test workflows skip it via paths-ignore
+        - -files~=^(?!erpnext/locale/main\.pot$)
+
+commands_restrictions:
+  queue:
+    conditions:
+      - or:
+          - sender=@erpnext-team
+          - sender=@framework-team
+          - sender-permission=admin
+          - sender=barredterra
+          - sender=vorasmit
+          - sender=Sudharsanan11
+          - sender=ljain112
+
+pull_request_rules:
+  - name: backport to develop
+    conditions:
+      - label="backport develop"
+    actions:
+      backport:
+        branches:
+          - develop
+        assignees:
+          - "{{ author }}"
+  - name: backport to version-14-hotfix
+    conditions:
+      - label="backport version-14-hotfix"
+    actions:
+      backport:
+        branches:
+          - version-14-hotfix
+        assignees:
+          - "{{ author }}"
+  - name: backport to version-15-hotfix
+    conditions:
+      - label="backport version-15-hotfix"
+    actions:
+      backport:
+        branches:
+          - version-15-hotfix
+        assignees:
+          - "{{ author }}"
+  - name: backport to version-16-hotfix
+    conditions:
+      - label="backport version-16-hotfix"
+    actions:
+      backport:
+        branches:
+          - version-16-hotfix
+        assignees:
+          - "{{ author }}"
+
+queue_rules:
+  - name: default
+    batch_size: 5
+    batch_max_wait_time: 10 min
+    merge_method: squash
+    queue_conditions:
+      - and: *pr_checks
+      - label!="dont squash"
+    merge_conditions: *suite_checks
+  - name: dont-squash
+    batch_size: 5
+    batch_max_wait_time: 10 min
+    merge_method: merge
+    queue_conditions:
+      - and: *pr_checks
+      - label="dont squash"
+    merge_conditions: *suite_checks
+
+merge_queue:
+  max_parallel_checks: 2
+  skip_intermediate_results: true

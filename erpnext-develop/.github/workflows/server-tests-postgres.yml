@@ -1,0 +1,235 @@
+name: Server (Postgres)
+
+on:
+  schedule:
+    # 03:00 AM IST daily (21:30 UTC the previous day)
+    - cron: "30 21 * * *"
+  pull_request:
+    types: [opened, reopened, synchronize]
+    paths-ignore:
+      - '**.js'
+      - '**.md'
+      - '**.html'
+      - 'crowdin.yml'
+      - '.coderabbit.yml'
+      - '.mergify.yml'
+      - '**/locale/main.pot'
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: server-postgres-develop-${{ github.event_name }}-${{ github.event.number || github.event_name == 'workflow_dispatch' && github.run_id || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Postgres CI stays on GitHub-hosted (free, full-speed VM per shard) but follows the same fan-out
+# we built for MariaDB: build the bench + reinstall ONCE in the setup job, bake the PostgreSQL
+# PGDATA into the artifact, and have 4 test shards start Postgres on that datadir — no per-shard
+# clone/build/reinstall/restore. Shards reuse the setup job's exact Python so the venv transplants.
+env:
+  TZ: 'Asia/Kolkata'
+  NODE_ENV: "production"
+  PYTHON_VERSION: '3.14'
+
+jobs:
+  setup:
+    name: Build & reinstall (setup)
+    runs-on: ubuntu-latest
+    # Runs on the daily schedule (and workflow_dispatch). On PRs it runs ONLY when the PR carries
+    # the 'postgres' label — the test job needs setup, so it's skipped too when this is.
+    if: >-
+      (github.event_name != 'pull_request'
+      || contains(github.event.pull_request.labels.*.name, 'postgres'))
+    timeout-minutes: 40
+    outputs:
+      python-version: ${{ steps.setup-python.outputs.python-version }}
+    steps:
+      - name: Clone
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - parallel:
+          - name: Setup Python
+            id: setup-python
+            uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+            with:
+              python-version: ${{ env.PYTHON_VERSION }}
+
+          - name: Check for valid Python & Merge Conflicts
+            run: |
+              python -m compileall -fq "${GITHUB_WORKSPACE}"
+              if grep -lr --exclude-dir=node_modules "^<<<<<<< " "${GITHUB_WORKSPACE}"
+                  then echo "Found merge conflicts"
+                  exit 1
+              fi
+
+          - name: Setup Node
+            uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+            with:
+              node-version: 24
+              check-latest: true
+
+          - name: Add to Hosts
+            run: echo "127.0.0.1 test_site" | sudo tee -a /etc/hosts
+
+          - name: Cache deps (uv/pip/npm/yarn)
+            uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+            with:
+              path: |
+                ~/.cache/uv
+                ~/.cache/pip
+                ~/.npm
+                ~/.cache/yarn
+              key: ${{ runner.os }}-deps-${{ hashFiles('**/*requirements.txt', '**/pyproject.toml', '**/yarn.lock') }}
+              restore-keys: ${{ runner.os }}-deps-
+
+          - name: Restore test timings
+            uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+            with:
+              path: ${{ runner.temp }}/test-timings.json
+              key: erpnext-postgres-timings-${{ github.run_id }}
+              restore-keys: erpnext-postgres-timings-
+
+          - name: Start DB
+            run: bash ${GITHUB_WORKSPACE}/.github/helper/start-db.sh
+            env:
+              DB: postgres
+              CI_DB_DATADIR: /home/runner/pgdata
+
+      - name: Install
+        run: bash "$GITHUB_WORKSPACE/.github/helper/setup-pilot.sh"
+        env:
+          DB: postgres
+          TYPE: server
+          FRAPPE_BRANCH: develop
+          # Anonymous git to github.com gets throttled to a 401; authenticate the clones.
+          CI_GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Warm up test data
+        run: |
+          "$HOME/pilot/bin/pilot" -b frappe-bench frappe --site test_site run-tests --lightmode --module erpnext.tests.bootstrap_test_data
+
+      - name: Stop DB and stage datadir
+        run: |
+          PG_BIN=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)
+          # Clean shutdown so the baked datadir is consistent. Do NOT swallow a failed stop with
+          # `|| true`: moving and tarring a still-running cluster ships a torn datadir the shards
+          # cannot crash-recover (full_page_writes is off). Fail the job instead — mirrors the
+          # MariaDB sister's "don't bake a dirty datadir" guard.
+          "$PG_BIN/pg_ctl" -D /home/runner/pgdata -m fast -w stop
+          mv /home/runner/pgdata /home/runner/pilot/benches/frappe-bench/pgdata
+
+      - name: Package bench for test shards
+        run: |
+          cp "${GITHUB_WORKSPACE}/.github/helper/hydrate.sh" /home/runner/pilot/benches/frappe-bench/hydrate.sh
+          cp "${GITHUB_WORKSPACE}/.github/helper/start-db.sh" /home/runner/pilot/benches/frappe-bench/start-db.sh
+          [ -f "${RUNNER_TEMP}/test-timings.json" ] && cp "${RUNNER_TEMP}/test-timings.json" /home/runner/pilot/benches/frappe-bench/test-timings.json || true
+          tar -I "zstd -T0 -3" -cpf "${GITHUB_WORKSPACE}/bench.tar.zst" -C /home/runner \
+            --exclude='.git' --exclude='node_modules' pilot/benches/frappe-bench
+          ls -lh "${GITHUB_WORKSPACE}/bench.tar.zst"
+
+      - name: Upload bench artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bench-pg
+          path: bench.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  test:
+    name: Python Unit Tests
+    needs: setup
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        container: [1, 2, 3, 4]
+    steps:
+      - parallel:
+          - name: Download bench artifact
+            uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+            with:
+              name: bench-pg
+
+          - name: Setup Python
+            uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+            with:
+              python-version: ${{ needs.setup.outputs.python-version }}
+
+          - name: Add to Hosts
+            run: echo "127.0.0.1 test_site" | sudo tee -a /etc/hosts
+
+          - name: Install shard runtime (redis)
+            run: command -v redis-server >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq redis-server; }
+
+      - name: Untar bench
+        run: |
+          tar -I zstd -xpf "${GITHUB_WORKSPACE}/bench.tar.zst" -C /home/runner
+          ls -ld /home/runner/pilot/benches/frappe-bench
+
+      - name: Hydrate (start Postgres on the baked datadir)
+        run: bash /home/runner/pilot/benches/frappe-bench/hydrate.sh
+        env:
+          DB: postgres
+          DB_HOST: 127.0.0.1
+          CI_DB_DATADIR: /home/runner/pilot/benches/frappe-bench/pgdata
+          BENCH_PATH: /home/runner/pilot/benches/frappe-bench
+
+      - name: Run Tests
+        run: |
+          cd "$HOME/pilot/benches/frappe-bench/sites"
+          # PDF tests fetch the asset bundles from http://test_site:8000/assets/...
+          ( nohup python3 -m http.server 8000 --bind 127.0.0.1 > ../web.log 2>&1 & )
+          for _ in $(seq 1 15); do (exec 3<>/dev/tcp/127.0.0.1/8000) 2>/dev/null && { exec 3>&- 3<&-; break; }; sleep 1; done
+          "$HOME/pilot/benches/frappe-bench/env/bin/python" -m frappe.utils.bench_helper frappe --site test_site run-tests \
+            --lightmode \
+            --app erpnext \
+            --workers 3 \
+            --shard "${{ matrix.container }}/${{ strategy.job-total }}" \
+            --retries 1 \
+            --timings-path "$HOME/pilot/benches/frappe-bench/test-timings.json" \
+            --write-timings "$RUNNER_TEMP/test-timings-${{ matrix.container }}.json"
+        env:
+          TYPE: server
+          FRAPPE_PRELOAD_DATABASE_DRIVERS: postgres
+
+      - name: Upload test timings
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: timings-pg-${{ matrix.container }}
+          path: ${{ runner.temp }}/test-timings-${{ matrix.container }}.json
+          if-no-files-found: ignore
+          retention-days: 1
+
+  save-timings:
+    name: Save Test Timings
+    needs: [test]
+    if: ${{ needs.test.result == 'success' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download test timings
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: timings-pg-*
+
+      - name: Merge test timings
+        run: |
+          python3 -c '
+          import glob, json, os
+          merged = {}
+          for p in sorted(glob.glob("timings-pg-*/test-timings-*.json")):
+              merged.update(json.load(open(p)))
+          if merged:
+              out = os.path.join(os.environ["RUNNER_TEMP"], "test-timings.json")
+              json.dump(dict(sorted(merged.items())), open(out, "w"), indent=2)
+          '
+
+      - name: Save test timings cache
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/test-timings.json
+          key: erpnext-postgres-timings-${{ github.run_id }}
